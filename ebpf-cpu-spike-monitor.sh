@@ -611,6 +611,7 @@ should_trigger_sampling() {
 #   输出: bpftrace 脚本文本到 stdout
 build_bpftrace_script() {
     local filter=""
+    local migrate_filter=""
     local proc_entry proc_name
     for proc_entry in "${TARGET_PROCS[@]}"; do
         proc_name="${proc_entry%%:*}"
@@ -619,6 +620,8 @@ build_bpftrace_script() {
         fi
         [[ -n "$filter" ]] && filter+=" || "
         filter+="comm == \"${proc_name}\""
+        [[ -n "$migrate_filter" ]] && migrate_filter+=" || "
+        migrate_filter+="args->comm == \"${proc_name}\""
     done
 
     if [[ -z "$filter" ]]; then
@@ -630,9 +633,17 @@ build_bpftrace_script() {
 profile:hz:${SAMPLE_FREQ} /${filter}/ {
     @cpu_stack[comm, kstack, ustack] = count();
 }
+tracepoint:sched:sched_migrate_task /${migrate_filter}/ {
+    @cpu_migrations[args->comm, args->orig_cpu, args->dest_cpu] = count();
+    @migrate_total[args->comm] = count();
+}
 END {
     print(@cpu_stack);
+    print(@cpu_migrations);
+    print(@migrate_total);
     clear(@cpu_stack);
+    clear(@cpu_migrations);
+    clear(@migrate_total);
 }
 EOF
     return 0
@@ -812,6 +823,9 @@ EOF
     # collect_dynamic_sysinfo (Task 7.1)
     collect_dynamic_sysinfo "$sampling_dir" || log_warn "动态系统信息采集失败"
 
+    # 采样前 CPU 亲和性/上下文切换快照
+    collect_cpu_migration_info "$sampling_dir" "before" 2>/dev/null || true
+
     # 5. 控制动态采样窗口
     local sampling_duration
     sampling_duration=$(monitor_sampling_window "$max_cpu" "$proc_name" "$vcpu_count")
@@ -854,7 +868,10 @@ EOF
         sed -i "s/^SAMPLING_DURATION=.*/SAMPLING_DURATION=${sampling_duration}/" "${sampling_dir}/metadata.txt"
     fi
 
-    # 10. 采集 mpstat 快照
+    # 10. 采样后 CPU 亲和性/上下文切换快照 (用于计算增量)
+    collect_cpu_migration_info "$sampling_dir" "after" 2>/dev/null || true
+
+    # 11. 采集 mpstat 快照
     if command -v mpstat &>/dev/null; then
         log_info "采集 mpstat 快照"
         _mpstat -P ALL 1 1 > "${sampling_dir}/mpstat_snapshot.txt" 2>/dev/null || {
@@ -1384,6 +1401,137 @@ collect_dynamic_sysinfo() {
     return 0
 }
 
+# collect_cpu_migration_info SAMPLING_DIR PHASE
+#   采集目标进程的 CPU 亲和性、上下文切换计数、cgroup cpuset 信息
+#   用于采样前后对比，定位 CPU 核间迁移问题
+#   参数: $1 = 采样目录路径, $2 = "before" 或 "after"
+#   返回: 0
+collect_cpu_migration_info() {
+    local sampling_dir="$1"
+    local phase="${2:-snapshot}"
+    local output_file="${sampling_dir}/cpu_migration_${phase}.txt"
+
+    {
+        echo "=== CPU 亲和性与上下文切换 (${phase}) ==="
+        echo "采集时间: $(date '+%Y-%m-%d %H:%M:%S')"
+        echo ""
+
+        local proc_name pid_list pid
+        for proc_name in "${!PROC_VCPU_MAP[@]}"; do
+            pid_list=$(pgrep -x "$proc_name" 2>/dev/null)
+            if [[ -z "$pid_list" ]]; then
+                echo "--- ${proc_name}: 未运行 ---"
+                echo ""
+                continue
+            fi
+
+            while read -r pid; do
+                [[ -z "$pid" ]] && continue
+                echo "--- ${proc_name} (PID: ${pid}) ---"
+
+                # CPU affinity mask
+                if command -v taskset &>/dev/null; then
+                    echo "CPU亲和性: $(taskset -p "$pid" 2>/dev/null || echo '不可用')"
+                fi
+
+                # /proc/<pid>/status: context switches + allowed CPUs
+                if [[ -r "/proc/${pid}/status" ]]; then
+                    grep -E '(Cpus_allowed|voluntary_ctxt_switches|nonvoluntary_ctxt_switches)' \
+                        "/proc/${pid}/status" 2>/dev/null
+                fi
+
+                # 当前运行 CPU (/proc/<pid>/stat field 39, 0-indexed=38)
+                if [[ -r "/proc/${pid}/stat" ]]; then
+                    local current_cpu
+                    current_cpu=$(awk '{print $39}' "/proc/${pid}/stat" 2>/dev/null)
+                    echo "当前运行CPU: ${current_cpu:-不可用}"
+                fi
+
+                # 线程级 CPU 分布 (/proc/<pid>/task/*/stat)
+                if [[ -d "/proc/${pid}/task" ]]; then
+                    echo "线程CPU分布:"
+                    local tid
+                    for tid in /proc/${pid}/task/*/; do
+                        tid="${tid%/}"
+                        tid="${tid##*/}"
+                        if [[ -r "/proc/${pid}/task/${tid}/stat" ]]; then
+                            local tname tcpu
+                            tname=$(awk '{print $2}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
+                            tcpu=$(awk '{print $39}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
+                            local tvol tinvol
+                            tvol=$(grep 'voluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | tail -1 | awk '{print $2}')
+                            tinvol=$(grep 'nonvoluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | awk '{print $2}')
+                            echo "  TID=${tid} ${tname} CPU=${tcpu} vol_csw=${tvol:-?} nonvol_csw=${tinvol:-?}"
+                        fi
+                    done
+                fi
+
+                # Cgroup 信息 (K8s cpuset / CPU 限额)
+                if [[ -r "/proc/${pid}/cgroup" ]]; then
+                    echo "Cgroup:"
+                    cat "/proc/${pid}/cgroup" 2>/dev/null
+                fi
+
+                # cgroup v2: cpu.max 和 cpuset.cpus.effective
+                local cgroup_path
+                cgroup_path=$(grep '^0::' "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+                if [[ -n "$cgroup_path" && -d "/sys/fs/cgroup${cgroup_path}" ]]; then
+                    local cg_dir="/sys/fs/cgroup${cgroup_path}"
+                    if [[ -r "${cg_dir}/cpu.max" ]]; then
+                        echo "CPU配额(cpu.max): $(cat "${cg_dir}/cpu.max" 2>/dev/null)"
+                    fi
+                    if [[ -r "${cg_dir}/cpuset.cpus.effective" ]]; then
+                        echo "有效CPU集合(cpuset.cpus.effective): $(cat "${cg_dir}/cpuset.cpus.effective" 2>/dev/null)"
+                    elif [[ -r "${cg_dir}/cpuset.cpus" ]]; then
+                        echo "CPU集合(cpuset.cpus): $(cat "${cg_dir}/cpuset.cpus" 2>/dev/null)"
+                    fi
+                fi
+
+                echo ""
+            done <<< "$pid_list"
+        done
+    } > "$output_file"
+}
+
+# compute_migration_delta SAMPLING_DIR
+#   对比采样前后的上下文切换计数，计算采样窗口内的增量
+#   参数: $1 = 采样目录路径
+#   输出: delta 文本到 stdout
+#   返回: 0
+compute_migration_delta() {
+    local sampling_dir="$1"
+    local before_file="${sampling_dir}/cpu_migration_before.txt"
+    local after_file="${sampling_dir}/cpu_migration_after.txt"
+
+    if [[ ! -r "$before_file" || ! -r "$after_file" ]]; then
+        echo "上下文切换增量: 不可用 (缺少前后对比数据)"
+        return 0
+    fi
+
+    echo "=== 采样期间上下文切换增量 ==="
+    local proc_name pid_list pid
+    for proc_name in "${!PROC_VCPU_MAP[@]}"; do
+        pid_list=$(pgrep -x "$proc_name" 2>/dev/null)
+        [[ -z "$pid_list" ]] && continue
+
+        while read -r pid; do
+            [[ -z "$pid" ]] && continue
+            # 进程级增量
+            local before_vol after_vol before_nonvol after_nonvol
+            before_vol=$(grep -A20 "PID: ${pid}" "$before_file" 2>/dev/null | grep '^voluntary_ctxt_switches' | awk '{print $2}')
+            after_vol=$(grep -A20 "PID: ${pid}" "$after_file" 2>/dev/null | grep '^voluntary_ctxt_switches' | awk '{print $2}')
+            before_nonvol=$(grep -A20 "PID: ${pid}" "$before_file" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | awk '{print $2}')
+            after_nonvol=$(grep -A20 "PID: ${pid}" "$after_file" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | awk '{print $2}')
+
+            if [[ -n "$before_vol" && -n "$after_vol" && -n "$before_nonvol" && -n "$after_nonvol" ]]; then
+                local delta_vol=$(( after_vol - before_vol ))
+                local delta_nonvol=$(( after_nonvol - before_nonvol ))
+                echo "${proc_name} (PID ${pid}): 自愿切换 +${delta_vol}, 非自愿切换 +${delta_nonvol}"
+            fi
+        done <<< "$pid_list"
+    done
+}
+
 # collect_ena_timeseries SAMPLING_DIR MAX_DURATION
 #   ENA 网络指标时序采集：以每秒 1 次频率采集 ENA_Allowance_Metrics 和 ENA_SRD_Metrics，
 #   计算逐秒增量，写入 ${SAMPLING_DIR}/ena_timeseries.txt
@@ -1624,6 +1772,55 @@ generate_report() {
             fi
         else
             echo "热点函数: 不可用 (bpftrace 输出文件为空或不可读)"
+        fi
+
+        # ===== CPU 核间迁移分析 =====
+        echo ""
+        echo "=== CPU 核间迁移分析 ==="
+
+        # bpftrace 捕获的迁移事件
+        if [[ -r "$bpftrace_file" ]] && [[ -s "$bpftrace_file" ]]; then
+            local has_migrations=false
+
+            # 输出迁移总计
+            if grep -q '@migrate_total' "$bpftrace_file" 2>/dev/null; then
+                echo "--- 采样期间迁移次数 ---"
+                grep '@migrate_total' "$bpftrace_file" | sed 's/@migrate_total\[/进程: /; s/\]: / 迁移次数: /'
+                echo ""
+                has_migrations=true
+            fi
+
+            # 输出迁移明细 (orig_cpu → dest_cpu)
+            if grep -q '@cpu_migrations' "$bpftrace_file" 2>/dev/null; then
+                echo "--- 迁移路径明细 (进程, 源CPU, 目标CPU): 次数 ---"
+                grep '@cpu_migrations' "$bpftrace_file" | sort -t: -k2 -rn | head -30
+                echo ""
+                has_migrations=true
+            fi
+
+            if ! $has_migrations; then
+                echo "采样期间未检测到 CPU 迁移事件"
+                echo ""
+            fi
+        else
+            echo "迁移数据: 不可用 (bpftrace 输出为空)"
+            echo ""
+        fi
+
+        # 采样前后上下文切换增量
+        if [[ -r "${sampling_dir}/cpu_migration_before.txt" ]]; then
+            echo "--- 采样前 CPU 亲和性 ---"
+            cat "${sampling_dir}/cpu_migration_before.txt"
+            echo ""
+        fi
+
+        if [[ -r "${sampling_dir}/cpu_migration_after.txt" ]]; then
+            local delta_output
+            delta_output=$(compute_migration_delta "$sampling_dir" 2>/dev/null)
+            if [[ -n "$delta_output" ]]; then
+                echo "$delta_output"
+                echo ""
+            fi
         fi
 
         # ===== ENA 网络指标 =====
