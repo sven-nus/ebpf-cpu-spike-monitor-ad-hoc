@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cpu-test
+---
+# Valkey instances (3 replicas)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+  namespace: cpu-test
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: valkey
+  template:
+    metadata:
+      labels:
+        app: valkey
+    spec:
+      containers:
+      - name: valkey
+        image: valkey/valkey:8-alpine
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey
+  namespace: cpu-test
+spec:
+  selector:
+    app: valkey
+  ports:
+  - port: 6379
+    targetPort: 6379
+---
+# Predixy proxy instances (2 replicas)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: predixy-conf
+  namespace: cpu-test
+data:
+  predixy.conf: |
+    Name predixy
+    Bind 0.0.0.0:7617
+    WorkerThreads 2
+    LogVerbSample 0
+    LogDebugSample 0
+    LogInfoSample 0
+    LogNoticeSample 1
+    LogWarnSample 1
+    LogErrorSample 1
+    Include try.conf
+  try.conf: |
+    ClusterServerPool {
+      Password ""
+      MasterReadPriority 60
+      DynamicSlots no
+      Servers {
+        + valkey:6379
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: predixy
+  namespace: cpu-test
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: predixy
+  template:
+    metadata:
+      labels:
+        app: predixy
+    spec:
+      containers:
+      - name: predixy
+        image: haodoop/predixy:latest
+        ports:
+        - containerPort: 7617
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        volumeMounts:
+        - name: config
+          mountPath: /opt/predixy/conf/
+      volumes:
+      - name: config
+        configMap:
+          name: predixy-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: predixy
+  namespace: cpu-test
+spec:
+  selector:
+    app: predixy
+  ports:
+  - port: 7617
+    targetPort: 7617
+---
+# CPU stress job - drives traffic to valkey directly to spike CPU
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cpu-stress
+  namespace: cpu-test
+spec:
+  parallelism: 3
+  completions: 3
+  template:
+    metadata:
+      labels:
+        app: cpu-stress
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: bench
+        image: valkey/valkey:8-alpine
+        command:
+        - sh
+        - -c
+        - |
+          echo "Waiting for valkey to be ready..."
+          sleep 10
+          echo "Starting benchmark against valkey..."
+          valkey-benchmark -h valkey -p 6379 -c 50 -n 500000 -t set,get -d 128 --threads 4 -q &
+          PID1=$!
+          echo "Starting benchmark against valkey (pipeline)..."
+          valkey-benchmark -h valkey -p 6379 -c 50 -n 500000 -P 16 -t set,get -d 256 -q &
+          PID2=$!
+          wait $PID1 $PID2
+          echo "Benchmark complete"
+        resources:
+          requests:
+            cpu: 200m
+          limits:
+            cpu: "1"
