@@ -31,8 +31,9 @@ set -uo pipefail
 # 配置
 # ============================================================================
 DIAG_DURATION=30                # 采集时长 (秒)
-TARGET_PROCS=""                 # 目标进程列表 (空格分隔), 空=自动检测 top CPU 进程
+TARGET_PROCS=""                 # 目标进程名过滤 (空格分隔), 空=自动检测 top CPU
 SAMPLE_FREQ=99                  # bpftrace 采样频率 (Hz)
+TOP_N=10                        # 自动检测时取 top N 进程
 
 # ============================================================================
 # 参数解析
@@ -73,6 +74,10 @@ NUM_CPUS=$(nproc)
 BPFTRACE_PID=""
 PERF_PID=""
 PERF_IPC_PID=""
+
+# 目标进程表: TARGET_PIDS[i]="PID", TARGET_META[PID]="comm|pod|namespace|container|cgroup"
+declare -a TARGET_PIDS=()
+declare -A TARGET_META=()
 MPSTAT_PID=""
 ATOP_PID=""
 PROCSTAT_PID=""
@@ -121,21 +126,175 @@ preflight_check() {
 }
 
 # ============================================================================
-# 自动检测 top CPU 进程
+# Pod/容器 信息解析 (从 cgroup 路径反查)
 # ============================================================================
-auto_detect_procs() {
+
+# 从 cgroup 路径提取 pod UID
+# cgroup v2: /kubepods/burstable/pod<uid>/<container-id>
+# cgroup v1: /kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/cri-containerd-<cid>.scope
+_extract_pod_uid() {
+    local cgroup_path="$1"
+    local uid=""
+    # cgroup v2 style
+    uid=$(echo "$cgroup_path" | grep -oP 'pod[0-9a-f-]+' | head -1 | sed 's/^pod//')
+    if [[ -z "$uid" ]]; then
+        # cgroup v1 style (dashes replaced with underscores)
+        uid=$(echo "$cgroup_path" | grep -oP 'pod[0-9a-f_]+' | head -1 | sed 's/^pod//; s/_/-/g')
+    fi
+    echo "$uid"
+}
+
+# 从 cgroup 路径提取 container ID
+_extract_container_id() {
+    local cgroup_path="$1"
+    # cgroup v2: 最后一段是 container id
+    # cgroup v1: cri-containerd-<cid>.scope
+    local cid=""
+    cid=$(echo "$cgroup_path" | grep -oP 'cri-containerd-\K[0-9a-f]+' | head -1)
+    if [[ -z "$cid" ]]; then
+        # cgroup v2: 最后一段
+        cid=$(echo "$cgroup_path" | awk -F/ '{print $NF}' | grep -oP '^[0-9a-f]{12,}')
+    fi
+    echo "${cid:0:12}"
+}
+
+# 通过 Pod UID 反查 Pod name 和 namespace
+# 优先 crictl，其次 /var/log/pods 目录名
+_resolve_pod_info() {
+    local pod_uid="$1"
+    [[ -z "$pod_uid" ]] && return
+
+    # 方法1: crictl pods (如果可用)
+    if command -v crictl &>/dev/null; then
+        local line
+        line=$(crictl pods 2>/dev/null | grep "$pod_uid" | head -1)
+        if [[ -n "$line" ]]; then
+            local pod_name pod_ns
+            pod_name=$(echo "$line" | awk '{print $4}')
+            pod_ns=$(echo "$line" | awk '{print $5}')
+            echo "${pod_name}|${pod_ns}"
+            return
+        fi
+    fi
+
+    # 方法2: /var/log/pods/<namespace>_<pod-name>_<uid>/
+    if [[ -d /var/log/pods ]]; then
+        local dir
+        for dir in /var/log/pods/*"${pod_uid}"*; do
+            if [[ -d "$dir" ]]; then
+                local basename="${dir##*/}"
+                # 格式: <namespace>_<pod-name>_<uid>
+                local pod_ns="${basename%%_*}"
+                local rest="${basename#*_}"
+                local pod_name="${rest%_*}"
+                echo "${pod_name}|${pod_ns}"
+                return
+            fi
+        done
+    fi
+}
+
+# 解析单个 PID 的 Pod/容器归属
+_resolve_pid_pod() {
+    local pid="$1"
+    local cgroup_path=""
+    local pod_uid="" container_id="" pod_name="" pod_ns=""
+
+    if [[ -r "/proc/${pid}/cgroup" ]]; then
+        cgroup_path=$(grep -E '^0::' "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+        # cgroup v1 fallback
+        [[ -z "$cgroup_path" ]] && cgroup_path=$(tail -1 "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+    fi
+
+    if [[ -n "$cgroup_path" ]]; then
+        pod_uid=$(_extract_pod_uid "$cgroup_path")
+        container_id=$(_extract_container_id "$cgroup_path")
+
+        if [[ -n "$pod_uid" ]]; then
+            local pod_info
+            pod_info=$(_resolve_pod_info "$pod_uid")
+            if [[ -n "$pod_info" ]]; then
+                pod_name="${pod_info%%|*}"
+                pod_ns="${pod_info##*|}"
+            fi
+        fi
+    fi
+
+    echo "${pod_name:-<host>}|${pod_ns:-<host>}|${container_id:-}|${cgroup_path:-}"
+}
+
+# ============================================================================
+# 进程发现 (PID 级别，关联 Pod 信息)
+# ============================================================================
+discover_target_pids() {
+    TARGET_PIDS=()
+    TARGET_META=()
+
     if [[ -n "$TARGET_PROCS" ]]; then
+        # 用户指定了进程名，pgrep 查找所有匹配的 PID
+        log "查找指定进程: ${TARGET_PROCS}"
+        for proc_name in $TARGET_PROCS; do
+            local pid_list
+            pid_list=$(pgrep -x "$proc_name" 2>/dev/null || true)
+            while read -r pid; do
+                [[ -z "$pid" ]] && continue
+                local comm pod_info
+                comm=$(cat "/proc/${pid}/comm" 2>/dev/null || echo "$proc_name")
+                pod_info=$(_resolve_pid_pod "$pid")
+                TARGET_PIDS+=("$pid")
+                TARGET_META["$pid"]="${comm}|${pod_info}"
+            done <<< "$pid_list"
+        done
+    else
+        # 自动检测: 取 top N CPU 进程 (按 PID 级别)
+        log "自动检测 CPU 使用率 top ${TOP_N} 进程..."
+        local line
+        while IFS= read -r line; do
+            local pid comm
+            pid=$(echo "$line" | awk '{print $1}')
+            comm=$(echo "$line" | awk '{print $2}')
+            [[ -z "$pid" || -z "$comm" ]] && continue
+            local pod_info
+            pod_info=$(_resolve_pid_pod "$pid")
+            TARGET_PIDS+=("$pid")
+            TARGET_META["$pid"]="${comm}|${pod_info}"
+        done < <(ps -eo pid=,comm=,%cpu= --sort=-%cpu 2>/dev/null \
+            | grep -vE '\[.*\]|ps$|grep$|cpu_diag|^$' \
+            | head -"${TOP_N}")
+    fi
+
+    # 输出发现结果
+    if [[ ${#TARGET_PIDS[@]} -eq 0 ]]; then
+        log "未发现目标进程"
         return
     fi
-    log "自动检测 CPU 使用率 top 进程..."
-    # 取 top 5 非内核、非自身的进程
-    TARGET_PROCS=$(ps -eo comm= --sort=-%cpu 2>/dev/null \
-        | grep -vE '^\[|^ps$|^grep$|^cpu_diag|^bash$|^sort$|^head$' \
-        | head -5 \
-        | sort -u \
-        | tr '\n' ' ')
-    TARGET_PROCS="${TARGET_PROCS% }"
-    log "自动检测到目标进程: ${TARGET_PROCS:-<无>}"
+
+    log "发现 ${#TARGET_PIDS[@]} 个目标进程:"
+    local pid
+    for pid in "${TARGET_PIDS[@]}"; do
+        local meta="${TARGET_META[$pid]}"
+        local comm pod_name pod_ns container_id
+        IFS='|' read -r comm pod_name pod_ns container_id _ <<< "$meta"
+        if [[ "$pod_name" == "<host>" ]]; then
+            log "  PID=${pid} comm=${comm} (host进程)"
+        else
+            log "  PID=${pid} comm=${comm} pod=${pod_ns}/${pod_name} container=${container_id}"
+        fi
+    done
+
+    # 同时写入文件供后续分析
+    {
+        echo "=== 目标进程清单 ==="
+        echo "采集时间: $(date '+%Y-%m-%d %H:%M:%S')"
+        printf "%-8s %-20s %-40s %-15s %-12s\n" "PID" "COMM" "POD" "NAMESPACE" "CONTAINER"
+        echo "--------------------------------------------------------------------------------------------"
+        for pid in "${TARGET_PIDS[@]}"; do
+            local meta="${TARGET_META[$pid]}"
+            local comm pod_name pod_ns container_id
+            IFS='|' read -r comm pod_name pod_ns container_id _ <<< "$meta"
+            printf "%-8s %-20s %-40s %-15s %-12s\n" "$pid" "$comm" "$pod_name" "$pod_ns" "$container_id"
+        done
+    } > "${WORK_DIR}/target_procs.txt"
 }
 
 # ============================================================================
@@ -248,29 +407,29 @@ start_perf_stat() {
 # 模块 3: eBPF 堆栈采样 + 核间迁移追踪
 # ============================================================================
 start_bpftrace() {
-    if [[ -z "$TARGET_PROCS" ]]; then
+    if [[ ${#TARGET_PIDS[@]} -eq 0 ]]; then
         log "[eBPF] 无目标进程，跳过 bpftrace"
         return
     fi
 
-    # 构建 profile 过滤条件
+    # 构建 PID 级别过滤条件
     local profile_filter=""
     local migrate_filter=""
-    for proc in $TARGET_PROCS; do
+    for pid in "${TARGET_PIDS[@]}"; do
         [[ -n "$profile_filter" ]] && profile_filter+=" || "
-        profile_filter+="comm == \"${proc}\""
+        profile_filter+="pid == ${pid}"
         [[ -n "$migrate_filter" ]] && migrate_filter+=" || "
-        migrate_filter+="args->comm == \"${proc}\""
+        migrate_filter+="args->pid == ${pid}"
     done
 
     local bt_script="${WORK_DIR}/diag.bt"
     cat > "$bt_script" <<BTEOF
 profile:hz:${SAMPLE_FREQ} /${profile_filter}/ {
-    @cpu_stack[comm, kstack, ustack] = count();
+    @cpu_stack[pid, comm, kstack, ustack] = count();
 }
 tracepoint:sched:sched_migrate_task /${migrate_filter}/ {
-    @cpu_migrations[args->comm, args->orig_cpu, args->dest_cpu] = count();
-    @migrate_total[args->comm] = count();
+    @cpu_migrations[args->comm, args->pid, args->orig_cpu, args->dest_cpu] = count();
+    @migrate_total[args->comm, args->pid] = count();
 }
 END {
     print(@cpu_stack);
@@ -282,7 +441,7 @@ END {
 }
 BTEOF
 
-    log "[eBPF] 启动 bpftrace (profile ${SAMPLE_FREQ}Hz + sched_migrate_task)..."
+    log "[eBPF] 启动 bpftrace (profile ${SAMPLE_FREQ}Hz, ${#TARGET_PIDS[@]} PIDs + sched_migrate_task)..."
     bpftrace "$bt_script" > "${WORK_DIR}/bpftrace_output.txt" 2>"${WORK_DIR}/bpftrace_err.txt" &
     BPFTRACE_PID=$!
 }
@@ -340,81 +499,86 @@ collect_proc_info() {
         echo "采集时间: $(date '+%Y-%m-%d %H:%M:%S')"
         echo ""
 
-        for proc in $TARGET_PROCS; do
-            local pid_list
-            pid_list=$(pgrep -x "$proc" 2>/dev/null || true)
-            if [[ -z "$pid_list" ]]; then
-                echo "--- ${proc}: 未找到 ---"
+        for pid in "${TARGET_PIDS[@]}"; do
+            [[ -z "$pid" ]] && continue
+            if ! [[ -d "/proc/${pid}" ]]; then
+                echo "--- PID ${pid}: 已退出 ---"
                 echo ""
                 continue
             fi
 
-            while read -r pid; do
-                [[ -z "$pid" ]] && continue
-                echo "--- ${proc} (PID: ${pid}) ---"
+            # 解析 Pod 归属信息
+            local meta="${TARGET_META[$pid]:-}"
+            local comm pod_name pod_ns container_id cgroup_path
+            IFS='|' read -r comm pod_name pod_ns container_id cgroup_path <<< "$meta"
 
-                # CPU 亲和性
-                if command -v taskset &>/dev/null; then
-                    taskset -p "$pid" 2>/dev/null || echo "taskset: 不可用"
-                fi
+            if [[ "$pod_name" != "<host>" && -n "$pod_name" ]]; then
+                echo "--- PID ${pid} | ${comm} | Pod: ${pod_ns}/${pod_name} | Container: ${container_id} ---"
+            else
+                echo "--- PID ${pid} | ${comm} | Host 进程 ---"
+            fi
 
-                # /proc/<pid>/status: 上下文切换 + CPU 亲和性
-                if [[ -r "/proc/${pid}/status" ]]; then
-                    grep -E '(Cpus_allowed|voluntary_ctxt_switches|nonvoluntary_ctxt_switches)' \
-                        "/proc/${pid}/status" 2>/dev/null || true
-                fi
+            # CPU 亲和性
+            if command -v taskset &>/dev/null; then
+                taskset -p "$pid" 2>/dev/null || echo "taskset: 不可用"
+            fi
 
-                # 当前运行的 CPU
-                if [[ -r "/proc/${pid}/stat" ]]; then
-                    local curr_cpu
-                    curr_cpu=$(awk '{print $39}' "/proc/${pid}/stat" 2>/dev/null)
-                    echo "当前运行CPU: ${curr_cpu:-?}"
-                fi
+            # /proc/<pid>/status: 上下文切换 + CPU 亲和性
+            if [[ -r "/proc/${pid}/status" ]]; then
+                grep -E '(Cpus_allowed|voluntary_ctxt_switches|nonvoluntary_ctxt_switches)' \
+                    "/proc/${pid}/status" 2>/dev/null || true
+            fi
 
-                # 线程级 CPU 分布
-                if [[ -d "/proc/${pid}/task" ]]; then
-                    echo "线程CPU分布:"
-                    for tid_dir in /proc/${pid}/task/*/; do
-                        local tid="${tid_dir%/}"; tid="${tid##*/}"
-                        if [[ -r "/proc/${pid}/task/${tid}/stat" ]]; then
-                            local tname tcpu tvol tinvol
-                            tname=$(awk '{print $2}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
-                            tcpu=$(awk '{print $39}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
-                            tvol=$(grep 'voluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | tail -1 | awk '{print $2}')
-                            tinvol=$(grep 'nonvoluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | awk '{print $2}')
-                            echo "  TID=${tid} ${tname} CPU=${tcpu} vol_csw=${tvol:-?} nonvol_csw=${tinvol:-?}"
-                        fi
-                    done
-                fi
+            # 当前运行的 CPU
+            if [[ -r "/proc/${pid}/stat" ]]; then
+                local curr_cpu
+                curr_cpu=$(awk '{print $39}' "/proc/${pid}/stat" 2>/dev/null)
+                echo "当前运行CPU: ${curr_cpu:-?}"
+            fi
 
-                # Cgroup (K8s cpuset / CPU 限额)
-                if [[ -r "/proc/${pid}/cgroup" ]]; then
-                    echo "Cgroup:"
-                    cat "/proc/${pid}/cgroup" 2>/dev/null
-                fi
-
-                # cgroup v2: cpu.max + cpuset.cpus.effective
-                local cgroup_path
-                cgroup_path=$(grep '^0::' "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
-                if [[ -n "$cgroup_path" && -d "/sys/fs/cgroup${cgroup_path}" ]]; then
-                    local cg_dir="/sys/fs/cgroup${cgroup_path}"
-                    [[ -r "${cg_dir}/cpu.max" ]] && \
-                        echo "CPU配额(cpu.max): $(cat "${cg_dir}/cpu.max" 2>/dev/null)"
-                    if [[ -r "${cg_dir}/cpuset.cpus.effective" ]]; then
-                        echo "有效CPU集合: $(cat "${cg_dir}/cpuset.cpus.effective" 2>/dev/null)"
-                    elif [[ -r "${cg_dir}/cpuset.cpus" ]]; then
-                        echo "CPU集合: $(cat "${cg_dir}/cpuset.cpus" 2>/dev/null)"
+            # 线程级 CPU 分布
+            if [[ -d "/proc/${pid}/task" ]]; then
+                echo "线程CPU分布:"
+                for tid_dir in /proc/${pid}/task/*/; do
+                    local tid="${tid_dir%/}"; tid="${tid##*/}"
+                    if [[ -r "/proc/${pid}/task/${tid}/stat" ]]; then
+                        local tname tcpu tvol tinvol
+                        tname=$(awk '{print $2}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
+                        tcpu=$(awk '{print $39}' "/proc/${pid}/task/${tid}/stat" 2>/dev/null)
+                        tvol=$(grep 'voluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | tail -1 | awk '{print $2}')
+                        tinvol=$(grep 'nonvoluntary_ctxt_switches' "/proc/${pid}/task/${tid}/status" 2>/dev/null | awk '{print $2}')
+                        echo "  TID=${tid} ${tname} CPU=${tcpu} vol_csw=${tvol:-?} nonvol_csw=${tinvol:-?}"
                     fi
-                    # CPU 限流统计 (K8s 关键指标)
-                    if [[ -r "${cg_dir}/cpu.stat" ]]; then
-                        echo "CPU限流(cpu.stat):"
-                        grep -E '(usage_usec|throttled|nr_periods|nr_bursts|burst_usec)' "${cg_dir}/cpu.stat" 2>/dev/null \
-                            | sed 's/^/  /'
-                    fi
-                fi
+                done
+            fi
 
-                echo ""
-            done <<< "$pid_list"
+            # Cgroup
+            if [[ -n "$cgroup_path" ]]; then
+                echo "Cgroup: ${cgroup_path}"
+            elif [[ -r "/proc/${pid}/cgroup" ]]; then
+                echo "Cgroup:"
+                cat "/proc/${pid}/cgroup" 2>/dev/null
+                cgroup_path=$(grep -E '^0::' "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+            fi
+
+            # cgroup v2: cpu.max + cpuset.cpus.effective + cpu.stat
+            if [[ -n "$cgroup_path" && -d "/sys/fs/cgroup${cgroup_path}" ]]; then
+                local cg_dir="/sys/fs/cgroup${cgroup_path}"
+                [[ -r "${cg_dir}/cpu.max" ]] && \
+                    echo "CPU配额(cpu.max): $(cat "${cg_dir}/cpu.max" 2>/dev/null)"
+                if [[ -r "${cg_dir}/cpuset.cpus.effective" ]]; then
+                    echo "有效CPU集合: $(cat "${cg_dir}/cpuset.cpus.effective" 2>/dev/null)"
+                elif [[ -r "${cg_dir}/cpuset.cpus" ]]; then
+                    echo "CPU集合: $(cat "${cg_dir}/cpuset.cpus" 2>/dev/null)"
+                fi
+                if [[ -r "${cg_dir}/cpu.stat" ]]; then
+                    echo "CPU限流(cpu.stat):"
+                    grep -E '(usage_usec|throttled|nr_periods|nr_bursts|burst_usec)' "${cg_dir}/cpu.stat" 2>/dev/null \
+                        | sed 's/^/  /'
+                fi
+            fi
+
+            echo ""
         done
     } > "$output"
 }
@@ -431,27 +595,29 @@ compute_proc_delta() {
 
     {
         echo "=== 采集期间上下文切换增量 (${DIAG_DURATION}s) ==="
-        for proc in $TARGET_PROCS; do
-            local pid_list
-            pid_list=$(pgrep -x "$proc" 2>/dev/null || true)
-            [[ -z "$pid_list" ]] && continue
+        for pid in "${TARGET_PIDS[@]}"; do
+            [[ -z "$pid" ]] && continue
+            local meta="${TARGET_META[$pid]:-}"
+            local comm pod_name pod_ns
+            IFS='|' read -r comm pod_name pod_ns _ _ <<< "$meta"
 
-            while read -r pid; do
-                [[ -z "$pid" ]] && continue
-                local bv av bnv anv
-                bv=$(grep -A20 "PID: ${pid}" "$before" 2>/dev/null | grep '^voluntary_ctxt_switches' | head -1 | awk '{print $2}')
-                av=$(grep -A20 "PID: ${pid}" "$after" 2>/dev/null | grep '^voluntary_ctxt_switches' | head -1 | awk '{print $2}')
-                bnv=$(grep -A20 "PID: ${pid}" "$before" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | head -1 | awk '{print $2}')
-                anv=$(grep -A20 "PID: ${pid}" "$after" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | head -1 | awk '{print $2}')
+            local bv av bnv anv
+            bv=$(grep -A20 "PID ${pid}" "$before" 2>/dev/null | grep '^voluntary_ctxt_switches' | head -1 | awk '{print $2}')
+            av=$(grep -A20 "PID ${pid}" "$after" 2>/dev/null | grep '^voluntary_ctxt_switches' | head -1 | awk '{print $2}')
+            bnv=$(grep -A20 "PID ${pid}" "$before" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | head -1 | awk '{print $2}')
+            anv=$(grep -A20 "PID ${pid}" "$after" 2>/dev/null | grep '^nonvoluntary_ctxt_switches' | head -1 | awk '{print $2}')
 
-                if [[ -n "$bv" && -n "$av" && -n "$bnv" && -n "$anv" ]]; then
-                    local dv=$(( av - bv ))
-                    local dnv=$(( anv - bnv ))
-                    local rate_v=$(( dv / DIAG_DURATION ))
-                    local rate_nv=$(( dnv / DIAG_DURATION ))
-                    echo "${proc} (PID ${pid}): vol_csw +${dv} (${rate_v}/s), nonvol_csw +${dnv} (${rate_nv}/s)"
+            if [[ -n "$bv" && -n "$av" && -n "$bnv" && -n "$anv" ]]; then
+                local dv=$(( av - bv ))
+                local dnv=$(( anv - bnv ))
+                local rate_v=$(( dv / DIAG_DURATION ))
+                local rate_nv=$(( dnv / DIAG_DURATION ))
+                local label="${comm}(PID ${pid})"
+                if [[ "$pod_name" != "<host>" && -n "$pod_name" ]]; then
+                    label="${pod_ns}/${pod_name}:${comm}(PID ${pid})"
                 fi
-            done <<< "$pid_list"
+                echo "${label}: vol_csw +${dv} (${rate_v}/s), nonvol_csw +${dnv} (${rate_nv}/s)"
+            fi
         done
     } > "$output"
 }
@@ -582,11 +748,52 @@ compute_psi_delta() {
 collect_top_cpu_snapshot() {
     local output="${WORK_DIR}/top_cpu_snapshot.txt"
     {
-        echo "=== 采集期间 Top CPU 进程 ==="
+        echo "=== 采集期间 Top CPU 进程 (含 Pod 归属) ==="
         echo "采集时间: $(date '+%Y-%m-%d %H:%M:%S')"
         echo ""
-        # 获取 CPU 占用 top 15 进程
-        ps -eo pid,ppid,user,%cpu,%mem,nlwp,psr,comm --sort=-%cpu 2>/dev/null | head -16
+        printf "%-8s %-6s %-10s %6s %6s %-5s %-3s %-20s %-40s\n" \
+            "PID" "PPID" "USER" "%CPU" "%MEM" "NLWP" "PSR" "COMM" "POD"
+        echo "-----------------------------------------------------------------------------------------------------------"
+
+        local line
+        while IFS= read -r line; do
+            local pid ppid user cpu mem nlwp psr comm
+            pid=$(echo "$line" | awk '{print $1}')
+            ppid=$(echo "$line" | awk '{print $2}')
+            user=$(echo "$line" | awk '{print $3}')
+            cpu=$(echo "$line" | awk '{print $4}')
+            mem=$(echo "$line" | awk '{print $5}')
+            nlwp=$(echo "$line" | awk '{print $6}')
+            psr=$(echo "$line" | awk '{print $7}')
+            comm=$(echo "$line" | awk '{print $8}')
+
+            [[ -z "$pid" || "$pid" == "PID" ]] && continue
+
+            # 快速解析 Pod 归属
+            local pod_label="<host>"
+            if [[ -r "/proc/${pid}/cgroup" ]]; then
+                local cg
+                cg=$(grep -E '^0::' "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+                [[ -z "$cg" ]] && cg=$(tail -1 "/proc/${pid}/cgroup" 2>/dev/null | cut -d: -f3)
+                local puid
+                puid=$(_extract_pod_uid "$cg" 2>/dev/null)
+                if [[ -n "$puid" ]]; then
+                    local pinfo
+                    pinfo=$(_resolve_pod_info "$puid" 2>/dev/null)
+                    if [[ -n "$pinfo" ]]; then
+                        local pn pns
+                        pn="${pinfo%%|*}"
+                        pns="${pinfo##*|}"
+                        pod_label="${pns}/${pn}"
+                    else
+                        pod_label="pod:${puid:0:8}..."
+                    fi
+                fi
+            fi
+
+            printf "%-8s %-6s %-10s %6s %6s %-5s %-3s %-20s %-40s\n" \
+                "$pid" "$ppid" "$user" "$cpu" "$mem" "$nlwp" "$psr" "$comm" "$pod_label"
+        done < <(ps -eo pid,ppid,user,%cpu,%mem,nlwp,psr,comm --sort=-%cpu 2>/dev/null | head -21)
     } > "$output"
 }
 
@@ -786,11 +993,11 @@ collect_probe_overhead() {
 # ============================================================================
 main() {
     preflight_check
-    auto_detect_procs
+    discover_target_pids
 
     echo "================================================================================"
     echo " CPU 性能诊断工具"
-    echo " 采集时长: ${DIAG_DURATION}s | 目标进程: ${TARGET_PROCS:-<auto>} | CPU: ${NUM_CPUS} 核"
+    echo " 采集时长: ${DIAG_DURATION}s | 目标进程: ${#TARGET_PIDS[@]} 个 | CPU: ${NUM_CPUS} 核"
     echo "================================================================================"
     echo ""
 
@@ -798,7 +1005,7 @@ main() {
     log "Phase 1/4: 采集基线和前置快照..."
     collect_baseline
     collect_ena_snapshot
-    [[ -n "$TARGET_PROCS" ]] && collect_proc_info "before"
+    [[ ${#TARGET_PIDS[@]} -gt 0 ]] && collect_proc_info "before"
     collect_softirq "before"
     collect_psi "before"
 
@@ -839,7 +1046,7 @@ main() {
 
     # --- Phase 4: 采集后快照 + 计算增量 ---
     log "Phase 4/4: 采集后置快照..."
-    [[ -n "$TARGET_PROCS" ]] && collect_proc_info "after"
+    [[ ${#TARGET_PIDS[@]} -gt 0 ]] && collect_proc_info "after"
     collect_softirq "after"
     collect_psi "after"
     collect_top_cpu_snapshot
